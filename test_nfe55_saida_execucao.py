@@ -331,7 +331,7 @@ class RitmoTest(unittest.TestCase):
         segundo_bloco = [p for t, _c, p in chamadas if t == 55.0]
         self.assertEqual(len(set(segundo_bloco)), 5)
 
-    def test_recusada_volta_no_bloco_seguinte_por_outro_ip(self):
+    def test_limite_para_no_primeiro_sinal_sem_tentar_outro_ip(self):
         estado, clock, sleep = self.relogio()
         ritmo = worker.RitmoCertificado(55, 5, clock=clock, sleep=sleep)
         rotas = [Rota(f"r{i}", f"http://10.0.0.{i}:8080") for i in range(1, 5)]
@@ -339,7 +339,7 @@ class RitmoTest(unittest.TestCase):
 
         def baixar(cert, key, ch, transporte, limitador, avisar=None, bloqueio=None):
             vistos.setdefault(ch, []).append(transporte.current().proxy_url)
-            if ch == "a" * 44 and len(vistos[ch]) == 1:
+            if ch == "a" * 44:
                 return "", "limite"
             return "<x/>", ""
 
@@ -347,10 +347,27 @@ class RitmoTest(unittest.TestCase):
         with patch.object(worker, "_baixar_na_faixa", side_effect=baixar):
             worker._descarregar_em_ritmo(Path("c"), Path("k"), ["a" * 44, "b" * 44], rotas, ritmo,
                                          ao_concluir=lambda c, x, e: concluidas.append((c, bool(x))), paralelo=2)
-        self.assertEqual(len(vistos["a" * 44]), 2)
-        self.assertNotEqual(vistos["a" * 44][0], vistos["a" * 44][1])
-        self.assertEqual(sorted(concluidas), [("a" * 44, True), ("b" * 44, True)])
-        self.assertEqual(ritmo.intervalo, 60.0)  # houve recusa: +5 s
+        # Limite sem horário renovaria o bloqueio se repetisse por outro IP: para na hora.
+        self.assertEqual(len(vistos["a" * 44]), 1)
+        self.assertNotIn("b" * 44, vistos)
+        self.assertEqual(concluidas, [("a" * 44, False)])
+
+    def test_cota_do_certificado_limita_os_downloads(self):
+        estado, clock, sleep = self.relogio()
+        ritmo = worker.RitmoCertificado(55, 5, clock=clock, sleep=sleep)
+        rotas = [Rota(f"r{i}", f"http://10.0.0.{i}:8080") for i in range(1, 6)]
+        pedidos = []
+
+        def baixar(cert, key, ch, transporte, limitador, avisar=None, bloqueio=None):
+            pedidos.append(ch)
+            return "<x/>", ""
+
+        cota = [4]
+        with patch.object(worker, "_baixar_na_faixa", side_effect=baixar):
+            worker._descarregar_em_ritmo(Path("c"), Path("k"), [f"{n:044d}" for n in range(10)], rotas, ritmo,
+                                         paralelo=5, cota=cota)
+        self.assertEqual(len(pedidos), 4)
+        self.assertEqual(cota[0], 0)
 
 
 if __name__ == "__main__":

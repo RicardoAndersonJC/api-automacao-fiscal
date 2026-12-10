@@ -128,7 +128,17 @@ SEFAZ_BACKOFF_MAX_SECONDS = 30.0
 SEFAZ_MAX_RETRIES_CAP = 3
 CIRCUIT_FAILURE_THRESHOLD = 5
 CANCELLED_QUEUE_ERROR = "[fora-da-fila] Fila cancelada"
-PORTAL_EMPTY_RETRY_LIMIT = 3
+def _env_int(name: str, default: int, low: int, high: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return max(low, min(high, value))
+
+
+# Página sem XML não repete a chave no mesmo job: cada tentativa gasta a cota diária do
+# certificado na SVRS (bloqueios de ~24 h a partir de 18/11/2026). A pendência volta depois.
+PORTAL_EMPTY_RETRY_LIMIT = _env_int("NFCE_NO_XML_RETRIES", 1, 1, 3)
 WORKER_BUSY_DETAIL = (
     "O worker já está ocupado com outros downloads de NFC-e. "
     "Aguarde o lote atual; esta empresa volta sozinha para a fila."
@@ -2026,9 +2036,9 @@ def run_job(job: Job, seed_bytes: bytes, pfx_bytes: bytes, password: str, option
         pilot_company_id = os.getenv("NFCE_PROXY_PILOT_EMPRESA_ID", "").strip()
         all_companies_batch = os.getenv("NFCE_PROXY_BATCH_ALL_COMPANIES") == "true"
         try:
-            batch_size = max(1, min(100, int(os.getenv("NFCE_PROXY_BATCH_SIZE", "100"))))
+            batch_size = max(1, min(100, int(os.getenv("NFCE_PROXY_BATCH_SIZE", "10"))))
         except ValueError:
-            batch_size = 100
+            batch_size = 10
         pilot_routes: list[OutboundRoute] = []
         if all_companies_batch or (pilot_company_id and job.empresa_id == pilot_company_id):
             webshare_key = os.getenv("NFCE_PROXY_PILOT_WEBSHARE_API_KEY", "").strip()
@@ -2113,6 +2123,8 @@ def run_job(job: Job, seed_bytes: bytes, pfx_bytes: bytes, password: str, option
         )
         paused_for_svrs = False
         budget_reached = False
+        # Cota do certificado reservada pela Edge para esta vez (raiz do CNPJ, janela de 24 h).
+        job_budget = options.get("xml_budget")
         # Antes de soltar uma onda em paralelo, 1 nota sozinha confirma que a SVRS não está
         # bloqueando o certificado (18/11: 85 pedidos simultâneos num certificado já bloqueado).
         download_probe_pending = os.getenv("NFCE_DOWNLOAD_PROBE", "true").strip().lower() != "false"
@@ -2254,7 +2266,7 @@ def run_job(job: Job, seed_bytes: bytes, pfx_bytes: bytes, password: str, option
                 processed = 0
                 route_shift = 0
                 while processed < pending_total and not paused_for_svrs:
-                    room = xml_budget_left(pending_saved)
+                    room = xml_budget_left(pending_saved, job_budget)
                     if room == 0:
                         budget_reached = True
                         break
@@ -2383,7 +2395,7 @@ def run_job(job: Job, seed_bytes: bytes, pfx_bytes: bytes, password: str, option
                         paused_for_svrs = True
             else:
                 for pending_index, pending in enumerate(pending_queue, 1):
-                    if xml_budget_left(pending_saved) == 0:
+                    if xml_budget_left(pending_saved, job_budget) == 0:
                         budget_reached = True
                         break
                     item = pending_download_item(pending)
@@ -2708,7 +2720,7 @@ def run_job(job: Job, seed_bytes: bytes, pfx_bytes: bytes, password: str, option
             offset = 0
             route_shift = 0
             while offset < len(candidates):
-                room = xml_budget_left(pending_saved)
+                room = xml_budget_left(pending_saved, job_budget)
                 if room == 0:
                     # Chaves restantes já estão na fila (evento discovered).
                     budget_reached = True
@@ -2796,7 +2808,7 @@ def run_job(job: Job, seed_bytes: bytes, pfx_bytes: bytes, password: str, option
 
         def download_or_queue(aamm: str, n_nf: int, key: str) -> None:
             nonlocal halt_reason, budget_reached
-            if xml_budget_left(pending_saved) == 0:
+            if xml_budget_left(pending_saved, job_budget) == 0:
                 # A chave já foi gravada na fila; a empresa cede a vez.
                 budget_reached = True
                 halt_reason = halt_reason or "budget"
@@ -3654,6 +3666,7 @@ async def create_internal_job(
     adiar_busca_novas: str = Form("false"),
     empresa_id: str = Form(""),
     organizacao_id: str = Form(""),
+    cota_xml: int = Form(0),
 ) -> dict[str, Any]:
     _cleanup_expired()
     _validate_internal_run(run_id, run_token)
@@ -3729,6 +3742,8 @@ async def create_internal_job(
         "start_number": inicio_nnf, "reference_date": data_referencia,
         "pending_items": normalized_pending,
         "missing_notes": normalized_missing,
+        # Sem cota (0) vale o teto do ambiente; a Edge só despacha com cota disponível.
+        "xml_budget": cota_xml if cota_xml > 0 else None,
     }
     with _jobs_lock:
         active_now = _live_jobs_locked()

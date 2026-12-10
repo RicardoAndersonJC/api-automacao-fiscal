@@ -271,7 +271,10 @@ class NfceWorkerTest(unittest.TestCase):
         self.assertFalse(download_retries_immediately("unavailable", 0))
 
     def test_empty_page_retry_preserves_the_global_interval(self):
-        self.assertTrue(download_retries_same_key("no_xml", 0))
+        # Padrão: página sem XML não repete no mesmo job (cada tentativa gasta a cota da SVRS).
+        self.assertFalse(download_retries_same_key("no_xml", 0))
+        with patch.object(worker, "PORTAL_EMPTY_RETRY_LIMIT", 3):
+            self.assertTrue(download_retries_same_key("no_xml", 0))
         self.assertFalse(download_retries_same_key("rate_limit", 1))
         self.assertFalse(download_retries_same_key("no_xml", 2))
         self.assertFalse(download_retries_same_key("unavailable", 0))
@@ -947,6 +950,34 @@ class MissingNotesRecoveryTests(unittest.TestCase):
         self.assertTrue(completed["budget_reached"])
         self.assertFalse(completed["pause_for_svrs"])
         self.assertIn("Pausa preventiva da SVRS", completed["message"])
+
+    def test_job_budget_from_edge_caps_the_turn(self):
+        import os
+
+        def download(*args, **kwargs):
+            item = args[3]
+            return item, "<nfeProc><NFe /></nfeProc>", "", "ok"
+
+        pendings = [
+            dict(aamm="2611", nnf=100 + index, chave=f"{index:044d}")
+            for index in range(1, 6)
+        ]
+        env = {
+            "NFCE_PROXY_BATCH_ALL_COMPANIES": "true",
+            "NFCE_PROXY_BATCH_SIZE": "2",
+            "NFCE_PROXY_PILOT_URL": "http://192.0.2.11:8080",
+            "NFCE_PROXY_PILOT_URL_2": "http://192.0.2.12:8080",
+        }
+        with patch.dict(os.environ, env), patch.object(worker, "XML_BUDGET_PER_RUN", 0):
+            job, callbacks, _consults = self.run_worker(
+                [],
+                dict(pending_only=True, pending_items=pendings, xml_budget=2),
+                downloads=download,
+            )
+        self.assertEqual(job.status, "completed", job.error)
+        self.assertEqual(sum(call.args[1] == "file" for call in callbacks), 2)
+        completed = [call.kwargs for call in callbacks if call.args[1] == "completed"][-1]
+        self.assertTrue(completed["budget_reached"])
 
     def test_xml_budget_helper(self):
         self.assertIsNone(worker.xml_budget_left(500, budget=0))

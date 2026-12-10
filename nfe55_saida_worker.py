@@ -507,7 +507,8 @@ def _inteiro_env(nome: str, padrao: int, minimo: int, maximo: int) -> int:
 
 
 TENTATIVAS_POR_CHAVE = 3
-INTERVALO_MINIMO = 5
+# O ritmo não desce abaixo de 30 s: cada download gasta a cota diária do certificado na SVRS.
+INTERVALO_MINIMO = 30
 INTERVALO_MAXIMO = 180
 
 
@@ -572,8 +573,11 @@ def _ritmo_do_certificado(cnpj: str) -> RitmoCertificado:
 
 
 def _paralelo_por_certificado() -> int:
-    """Downloads simultâneos do mesmo certificado, cada um em um IP diferente (padrão 10)."""
-    return _inteiro_env("NFE55_PARALELO_POR_CERTIFICADO", 10, 1, 100)
+    """Downloads simultâneos do mesmo certificado, cada um em um IP diferente (padrão 5).
+
+    Mais IPs não aumentam a cota: a SVRS conta por certificado (bloqueios de ~24 h desde 18/11/2026).
+    """
+    return _inteiro_env("NFE55_PARALELO_POR_CERTIFICADO", 5, 1, 100)
 
 
 def _descarregar_em_ritmo(
@@ -586,12 +590,14 @@ def _descarregar_em_ritmo(
     bloqueio: Bloqueio | None = None,
     avisar: Any = None,
     paralelo: int | None = None,
+    cota: list[int] | None = None,
 ) -> None:
     """Blocos de até `paralelo` chaves do mesmo certificado, cada uma em um IP do rodízio.
 
     Entre um bloco e o seguinte vale o ritmo do certificado (55 s desde o último sucesso, +5/-5 s).
     A chave recusada volta no bloco seguinte por outro IP, até 3 tentativas; nota indisponível ou
-    acesso negado não repetem. Bloqueio com horário da SVRS encerra na hora.
+    acesso negado não repetem. Qualquer limite da SVRS (com ou sem horário) encerra na hora.
+    cota[0] é quantos downloads ainda cabem nesta execução (reservados pela Edge); None = sem teto.
     avisar(texto, posicao) devolve True para cancelar.
     """
     limitador = _limitador()
@@ -621,6 +627,11 @@ def _descarregar_em_ritmo(
             ritmo.dormir(espera)
         # O primeiro bloco é a sonda: 1 chave só; com o certificado bloqueado, gasta 1 tentativa e não 10.
         tamanho = 1 if bloco == 0 else largura
+        if cota is not None:
+            if cota[0] <= 0:
+                return
+            tamanho = min(tamanho, cota[0])
+            cota[0] -= min(tamanho, len(pendentes))
         bloco += 1
         atual, pendentes = pendentes[:tamanho], pendentes[tamanho:]
         trabalhos = [(chave, gestor_seguinte()) for chave in atual]
@@ -640,7 +651,10 @@ def _descarregar_em_ritmo(
         houve_sucesso = False
         houve_recusa = False
         repetir: list[str] = []
-        parar = bool(bloqueio is not None and bloqueio.ate)
+        # Primeiro sinal de limite para tudo: tentar de novo por outro IP renova o bloqueio.
+        parar = bool(bloqueio is not None and bloqueio.ate) or any(
+            not resultados[chave][0] and resultados[chave][1] == "limite" for chave in atual
+        )
         for chave in atual:
             xml, erro = resultados[chave]
             tentativas[chave] = tentativas.get(chave, 0) + 1
@@ -713,6 +727,8 @@ def _executar(run_id: str, token: str, semente: bytes, pfx: bytes, senha: str, o
             downloads_parados = ""
             bloqueio = Bloqueio()
             ritmo = _ritmo_do_certificado(cfg["CNPJ"])
+            # Cota do certificado reservada pela Edge (raiz do CNPJ, janela de 24 h); 0 = sem teto.
+            cota = [int(opcoes["cota_xml"])] if int(opcoes.get("cota_xml") or 0) > 0 else None
             limite = min(int(opcoes.get("max_numeracoes") or 300), MAX_NUMEROS)
             parada = max(1, min(int(opcoes.get("stop_217") or 15), 100))
 
@@ -796,7 +812,7 @@ def _executar(run_id: str, token: str, semente: bytes, pfx: bytes, senha: str, o
 
                     _descarregar_em_ritmo(
                         cert_path, key_path, pedaco, rotas, ritmo, ao_concluir, bloqueio=bloqueio,
-                        avisar=avisar,
+                        avisar=avisar, cota=cota,
                     )
                     if cancelado:
                         _callback(run_id, token, "done", mensagem="Busca cancelada.", consultadas=consultadas, encontradas=len(encontradas), salvas=salvas)
@@ -807,6 +823,8 @@ def _executar(run_id: str, token: str, semente: bytes, pfx: bytes, senha: str, o
                         downloads_parados = f"Download bloqueado pela SVRS até {texto_bloqueio(bloqueio.ate)}."
                     elif houve_limite:
                         downloads_parados = "Limite da SVRS (429) no download."
+                    elif cota is not None and cota[0] <= 0:
+                        downloads_parados = "Cota diária do certificado na SVRS atingida."
                     elif not baixados_na_onda:
                         downloads_parados = "O portal não devolveu XML neste lote."
                     elif ondas >= _ondas_por_execucao():
@@ -968,6 +986,7 @@ async def iniciar(
     cursor_aamm: str = Form(""),
     cursor_nnf: int = Form(0),
     lacunas_abertas: str = Form("[]"),
+    cota_xml: int = Form(0),
 ) -> dict[str, str]:
     _validar_execucao(run_id, run_token)
     if not _vaga.acquire(blocking=False):
@@ -992,6 +1011,7 @@ async def iniciar(
             "cursor_aamm": re.sub(r"\D", "", cursor_aamm)[:4],
             "cursor_nnf": cursor_nnf,
             "lacunas_abertas": lacunas_abertas,
+            "cota_xml": max(0, cota_xml),
         })
     except HTTPException:
         _vaga.release()
